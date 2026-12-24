@@ -5,6 +5,17 @@ name: E2E Autofix (file Linear issue)
 # pipeline picks it up (see the FIB-18659 plan, Phase 4) — this job does NOT
 # diagnose, fix, or open PRs itself; it only reports the failure.
 #
+# TRUST BOUNDARY (pentest PF-90 / FIB-23461): `workflow_run` also fires for fork
+# PR runs, and those runs execute contributor-supplied code whose failure output
+# must never reach the issue tracker with Fiber's credentials. Two guards:
+#   1. The job below runs only when the triggering run came from THIS
+#      repository (the nightly and pushes to main) — a fork run's failure is
+#      visible on the PR itself and files nothing.
+#   2. The issue body links to the run instead of pasting its log — a link
+#      carries no attacker-chosen text. Anyone with repo read access can open
+#      it; the fixer fetches the log itself in its own sandbox.
+# The script re-checks guard 1 (exit 0, no issue) for defense in depth.
+#
 # Note: the `openfiber` Linear label doesn't exist yet as of writing — until
 # it's created and this repo is onboarded to autosolver (config.jsonc +
 # gauntlet2 image build, done outside this repo), the issue still gets filed
@@ -18,7 +29,9 @@ on:
 
 jobs:
   file-issue:
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -27,21 +40,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Get failure log
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          gh run view "$RUN_ID" --log-failed > failure-log.txt || echo "(could not fetch failure log)" > failure-log.txt
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
+      # No failure-log capture on purpose: the issue links to the run instead
+      # of embedding its log, so no test-derived text reaches Linear
+      # (pentest PF-90 / FIB-23461).
       - name: File Linear issue
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          TRIGGER_EVENT: ${{ github.event.workflow_run.event }}
         run: node nextjs/scripts/e2e-autofix.mjs
