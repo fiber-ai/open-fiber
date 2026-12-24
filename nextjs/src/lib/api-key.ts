@@ -1,15 +1,37 @@
 import type { IncomingMessage, ServerResponse } from "http";
+import { TLSSocket } from "tls";
 
 const COOKIE_NAME = "fiber-api-key";
+const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
+const COOKIE_BASE_ATTRIBUTES = "Path=/; HttpOnly; SameSite=Lax";
 
-export function getApiKeyFromRequest(req: IncomingMessage): string {
+/**
+ * True when this request reached the server over HTTPS — directly (TLS
+ * socket) or via a reverse proxy that sets x-forwarded-proto. The cookie's
+ * Secure flag follows the request rather than being hardcoded so that a
+ * plain-HTTP localhost run keeps working; browsers refuse Secure cookies
+ * over plain HTTP. The trade-off: on a plain-HTTP deployment the key still
+ * travels unencrypted on the network path, so serve OpenFiber over HTTPS
+ * (pentest PF-62 / FIB-23423).
+ */
+function requestIsHttps(req: IncomingMessage): boolean {
+  if (req.socket instanceof TLSSocket && req.socket.encrypted) return true;
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  return typeof forwardedProto === "string" && forwardedProto.split(",")[0]?.trim() === "https";
+}
+
+function readApiKeyFromCookie(req: IncomingMessage): string {
   const cookieHeader = req.headers.cookie ?? "";
   const match = cookieHeader
     .split(";")
     .map((c) => c.trim())
     .find((c) => c.startsWith(`${COOKIE_NAME}=`));
 
-  const cookieKey = match ? decodeURIComponent(match.split("=")[1] ?? "") : "";
+  return match ? decodeURIComponent(match.split("=")[1] ?? "") : "";
+}
+
+export function getApiKeyFromRequest(req: IncomingMessage): string {
+  const cookieKey = readApiKeyFromCookie(req);
   if (cookieKey) return cookieKey;
 
   // Falls back to FIBER_API_KEY only when the visitor hasn't set their own key via
@@ -17,16 +39,38 @@ export function getApiKeyFromRequest(req: IncomingMessage): string {
   return process.env.FIBER_API_KEY ?? "";
 }
 
-export function setApiKeyCookie(res: ServerResponse, apiKey: string) {
+export function setApiKeyCookie(req: IncomingMessage, res: ServerResponse, apiKey: string) {
+  const secure = requestIsHttps(req) ? "; Secure" : "";
   res.setHeader(
     "Set-Cookie",
-    `${COOKIE_NAME}=${encodeURIComponent(apiKey)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 365}`
+    `${COOKIE_NAME}=${encodeURIComponent(apiKey)}; ${COOKIE_BASE_ATTRIBUTES}; Max-Age=${COOKIE_MAX_AGE_SECONDS}${secure}`
   );
 }
 
+/**
+ * Clears both the legacy (no Secure flag) and the Secure variant of the
+ * cookie: browsers identify cookies by name/domain/path, but a Set-Cookie
+ * whose attributes don't match the stored cookie does not reliably replace
+ * or delete it, so both forms are sent to make sign-out deterministic.
+ */
 export function clearApiKeyCookie(res: ServerResponse) {
-  res.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
-  );
+  res.setHeader("Set-Cookie", [
+    `${COOKIE_NAME}=; ${COOKIE_BASE_ATTRIBUTES}; Max-Age=0`,
+    `${COOKIE_NAME}=; ${COOKIE_BASE_ATTRIBUTES}; Secure; Max-Age=0`,
+  ]);
+}
+
+/**
+ * Cookies issued before the Secure flag was added keep their old attributes
+ * until they expire (up to a year), so re-issue the cookie with its current
+ * value whenever an existing session makes its next request over HTTPS — the
+ * upgrade lands on first use instead of at expiry. No-op on plain HTTP
+ * (browsers refuse Secure cookies there) and when no cookie is set (the
+ * environment fallback never writes one).
+ */
+export function refreshApiKeyCookie(req: IncomingMessage, res: ServerResponse): void {
+  if (!requestIsHttps(req)) return;
+  const cookieKey = readApiKeyFromCookie(req);
+  if (!cookieKey) return;
+  setApiKeyCookie(req, res, cookieKey);
 }
