@@ -13,6 +13,6 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(200).json({ ok: true, cleared: true });
   }
 
-  setApiKeyCookie(res, apiKey);
+  setApiKeyCookie(req, res, apiKey);
   return res.status(200).json({ ok: true });
 }
