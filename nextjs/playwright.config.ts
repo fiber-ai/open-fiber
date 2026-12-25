@@ -18,7 +18,13 @@ export default defineConfig({
   timeout: 60_000,
   use: {
     baseURL: BASE_URL,
-    trace: "retain-on-failure",
+    // Traces record request headers (the fiber-api-key cookie) and typed
+    // input (the /setup form), so a trace contains the real API key. In CI
+    // tracing stays off so no recording of the key can ever be produced —
+    // this is the safeguard behind the "no artifact uploads" rule in
+    // .github/workflows/e2e.yml (pentest PF-10 / FIB-23369). Locally,
+    // retain-on-failure traces never leave your machine.
+    trace: process.env.CI ? "off" : "retain-on-failure",
     screenshot: "only-on-failure",
     storageState: "e2e/.auth/storageState.json",
   },
